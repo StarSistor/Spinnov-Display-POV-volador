@@ -1,0 +1,518 @@
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+
+#include <QMC5883LCompass.h>
+
+// POV texto con Adafruit_NeoPixel
+// Llama processYaw(yaw_hr) cada vez que calcules yaw (0..360 float)
+
+#include <Adafruit_NeoPixel.h>
+#include <Arduino.h>
+
+#define LED_PIN 15
+#define NUM_LEDS 7
+
+//13 y 12 para motores
+Adafruit_NeoPixel strip(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
+
+// ----------------- CONFIG -----------------
+const uint8_t DISPLAY_BRT = 80;        // intensidad roja (0..255)//8 ANTERIORMENTE
+float SECTOR_DEGREES = 17.0f;         // ancho del sector en grados
+float centerAngle = 0.0f;             // centrar aquí (ajusta o calibra desde tu código)
+
+// Texto a mostrar (MAYÚSCULAS, espacio). Cambia aquí.
+const char* MESSAGE = " NEXT MAV     ";
+
+// Espacio entre caracteres (0..n columnas)
+const int SPACING_COLS = 1;
+
+// Control de inversión
+const bool VERTICAL_INVERT = false;   // invierte bits verticalmente (in<->out)
+const bool REVERSE_COLS = false;      // invierte el orden global de columnas (left-right)
+const bool MIRROR_PER_CHAR = false;   // invierte (mirror) cada carácter (in->out por letra)
+
+// Suavizado del yaw (EMA) para evitar jitter
+const float YAW_EMA_ALPHA = 0.35f;
+// ------------------------------------------
+
+/* Font 5x7 (space + A..Z). Cada entrada 5 columnas (LSB = bottom LED) */
+const uint8_t font5x7[][5] = {
+  {0x00,0x00,0x00,0x00,0x00}, // ' '
+  {0x7E,0x11,0x11,0x11,0x7E}, // A
+  {0x7F,0x49,0x49,0x49,0x36}, // B
+  {0x3E,0x41,0x41,0x41,0x22}, // C
+  {0x7F,0x41,0x41,0x22,0x1C}, // D
+  {0x7F,0x49,0x49,0x49,0x41}, // E
+  {0x7F,0x09,0x09,0x09,0x01}, // F
+  {0x3E,0x41,0x49,0x49,0x7A}, // G
+  {0x7F,0x08,0x08,0x08,0x7F}, // H
+  {0x00,0x41,0x7F,0x41,0x00}, // I
+  {0x20,0x40,0x41,0x3F,0x01}, // J
+  {0x7F,0x08,0x14,0x22,0x41}, // K
+  {0x7F,0x40,0x40,0x40,0x40}, // L
+  {0x7F,0x02,0x0C,0x02,0x7F}, // M
+  {0x7F,0x04,0x08,0x10,0x7F}, // N
+  {0x3E,0x41,0x41,0x41,0x3E}, // O
+  {0x7F,0x09,0x09,0x09,0x06}, // P
+  {0x3E,0x41,0x51,0x21,0x5E}, // Q
+  {0x7F,0x09,0x19,0x29,0x46}, // R
+  {0x46,0x49,0x49,0x49,0x31}, // S
+  {0x01,0x01,0x7F,0x01,0x01}, // T
+  {0x3F,0x40,0x40,0x40,0x3F}, // U
+  {0x1F,0x20,0x40,0x20,0x1F}, // V
+  {0x3F,0x40,0x38,0x40,0x3F}, // W
+  {0x63,0x14,0x08,0x14,0x63}, // X
+  {0x07,0x08,0x70,0x08,0x07}, // Y
+  {0x61,0x51,0x49,0x45,0x43}  // Z
+};
+
+// ----------------------------------------
+// buffer de columnas del mensaje (dinámico)
+uint16_t* messageCols = nullptr;
+int totalCols = 0;
+
+// estado yaw
+float yawSmoothed = -1.0f;
+int lastShownIndex = -1;
+
+// ---------- prototipos ----------
+void buildMessageColumns(const char* msg);
+void freeMessageCols();
+void showColumn(uint16_t bits);
+void processYaw(float yaw_deg);
+float wrapAngle(float a);
+// -------------------------------
+
+QMC5883LCompass magnetometro;
+
+int16_t mx, my, mz;
+float ang_mag;
+
+int amplitud;
+int Speed;
+
+// Variables to store the current state of the slider, joystick, and switch
+int sliderValue = 0;
+int scaledX, scaledY;
+int joystickXValue = 0;
+int joystickYValue = 0;
+
+bool switchValue = false;
+
+ESP8266WebServer server(80);
+
+void scaleJoystickValues(int rawX, int rawY, int& scaledX, int& scaledY) {
+  // Calculate angle in radians
+  float angle = atan2(rawY, rawX);
+
+  // Convert radians to degrees
+  int degrees = int(angle * 180 / PI);
+
+  // Adjust for negative values
+  if (degrees < 0) {
+    degrees += 360;
+  }
+
+  // Scale the angle to the desired range (0 to 360)
+  degrees = (degrees + 90) % 360;
+
+  // Update scaled X and Y values
+  scaledX = degrees;
+  scaledY = 0;  // Adjust as needed based on your specific requirements
+}
+
+
+// ---------- PARÁMETROS AJUSTABLES ----------
+const float MAX_PRED_MS = 15.0;    // horizonte máximo de predicción (ms). Ajusta 5..25
+const float VEL_EMA_ALPHA = 0.35;  // suavizado EMA para velocidad (0..1)
+const float ACC_EMA_ALPHA = 0.20;  // suavizado EMA para aceleración
+const int PWM_PIN = 13;             // pin PWM — en muchas placas pin 1 es TX Serial: verifica tu HW!
+// ------------------------------------------------
+
+
+// Estado para interpolación/predicción
+bool haveSample1 = false;
+bool haveSample2 = false;
+unsigned long t1_ms = 0;
+unsigned long t0_ms = 0;
+float yaw1 = 0.0;   // unwrapped (deg)
+float yaw0 = 0.0;   // unwrapped (deg)
+float vel_smoothed = 0.0; // deg / ms
+float acc_smoothed = 0.0; // deg / ms^2
+
+// ---------- HELPERS ----------
+float wrap360(float a) {
+  while (a < 0.0f) a += 360.0f;
+  while (a >= 360.0f) a -= 360.0f;
+  return a;
+}
+
+// diferencia angular mínima (-180..+180]
+float shortestAngleDiffDeg(float target, float source) {
+  float d = target - source;
+  while (d <= -180.0f) d += 360.0f;
+  while (d > 180.0f) d -= 360.0f;
+  return d;
+}
+
+// unwrap de una medición 0..360 en referencia a refUnwrapped (unwrapped)
+float unwrapAngleToRef(float measuredDeg360, float refUnwrapped) {
+  float ref360 = fmod(refUnwrapped, 360.0f);
+  if (ref360 < 0) ref360 += 360.0f;
+  float diff = shortestAngleDiffDeg(measuredDeg360, ref360);
+  return refUnwrapped + diff;
+}
+
+// llamada cada vez que llega una nueva medición del magnetómetro (0..360)
+void onNewYaw(float measuredYaw360, unsigned long now_ms) {
+  if (!haveSample1) {
+    // primera muestra
+    yaw1 = measuredYaw360;
+    t1_ms = now_ms;
+    vel_smoothed = 0.0f;
+    acc_smoothed = 0.0f;
+    haveSample1 = true;
+    return;
+  }
+
+  // desplazar muestra
+  yaw0 = yaw1;
+  t0_ms = t1_ms;
+
+  // unwrapar nueva medida relativo a yaw0
+  float yaw1_unwrapped = unwrapAngleToRef(measuredYaw360, yaw0);
+  yaw1 = yaw1_unwrapped;
+  t1_ms = now_ms;
+  haveSample2 = true;
+
+  // calcular velocidad instantanea (deg/ms)
+  unsigned long dt_ms = (t1_ms - t0_ms);
+  if (dt_ms < 1) dt_ms = 1;
+  float vel_inst = (yaw1 - yaw0) / float(dt_ms); // deg / ms
+
+  // aceleración instantánea aproximada
+  float acc_inst = (vel_inst - vel_smoothed) / float(dt_ms);
+
+  // EMA
+  vel_smoothed = VEL_EMA_ALPHA * vel_inst + (1.0f - VEL_EMA_ALPHA) * vel_smoothed;
+  acc_smoothed = ACC_EMA_ALPHA * acc_inst + (1.0f - ACC_EMA_ALPHA) * acc_smoothed;
+}
+
+// Hermite entre y0,y1 con derivadas v0,v1 (en deg/ms). s en [0,1], dt_ms es t1-t0 en ms.
+float hermiteInterp(float y0u, float y1u, float v0, float v1, float s, float dt_ms) {
+  float m0 = v0 * dt_ms;
+  float m1 = v1 * dt_ms;
+  float s2 = s * s;
+  float s3 = s2 * s;
+  float h00 =  2*s3 - 3*s2 + 1;
+  float h10 =    s3 - 2*s2 + s;
+  float h01 = -2*s3 + 3*s2;
+  float h11 =    s3 -   s2;
+  return h00*y0u + h10*m0 + h01*y1u + h11*m1;
+}
+
+// devuelve yaw estimado en 0..360 usando interpolación/extrapolación
+float getHighRateYaw(unsigned long now_ms) {
+  if (!haveSample1) return 0.0f;
+  if (!haveSample2) return wrap360(yaw1);
+
+  if (now_ms >= t0_ms && now_ms <= t1_ms) {
+    float dt = float(t1_ms - t0_ms);
+    if (dt <= 0.0f) return wrap360(yaw1);
+    float s = float(now_ms - t0_ms) / dt;
+    float v0 = (yaw1 - yaw0) / dt; // deg/ms (simple)
+    float v1 = vel_smoothed;
+    float y_unwrapped = hermiteInterp(yaw0, yaw1, v0, v1, s, dt);
+    return wrap360(y_unwrapped);
+  }
+
+  // extrapolación limitada hacia adelante
+  if (now_ms > t1_ms) {
+    float dt_pred = float(now_ms - t1_ms);
+    if (dt_pred > MAX_PRED_MS) dt_pred = MAX_PRED_MS;
+    float yaw_pred_unwrapped = yaw1 + vel_smoothed * dt_pred + 0.5f * acc_smoothed * dt_pred * dt_pred;
+    return wrap360(yaw_pred_unwrapped);
+  }
+
+  // (teórico) ahora < t0_ms -> devuelve yaw0 (no es común)
+  return wrap360(yaw0);
+}
+
+
+void setup(void){
+  Serial.begin(115200);
+  const char* apSSID = "MiVTOL_AP"; 
+  const char* apPassword = "12345678"; // opcional, mínimo 8 caracteres 
+  WiFi.softAP(apSSID, apPassword); 
+  Serial.print("AP creado. IP AP: "); 
+  Serial.println(WiFi.softAPIP()); // mostrará 192.168.4.1
+
+
+  server.on("/", handleRoot);  // Call the 'handleRoot' function when a client requests URI "/"
+  server.on("/slider", handleSlider);  // Call the 'handleSlider' function when a client requests URI "/slider"
+  server.on("/joystick", HTTP_GET, handleJoystick);  // Call the 'handleJoystick' function when a client requests URI "/joystick"
+  server.on("/switch", handleSwitch);  // Call the 'handleSwitch' function when a client requests URI "/switch"
+
+  server.begin();  // Actually start the server
+  Serial.println("HTTP server started");
+
+
+
+ Wire.begin();
+ 
+ //accelgyro.setI2CBypassEnabled(true); //SOLO USARLO CUANDO SE UTILIZA EL MPU6050 TAMBIEN
+
+    magnetometro.init();
+
+  pinMode(PWM_PIN, OUTPUT);
+
+  
+
+  strip.begin();
+  strip.setBrightness(255); // no reescalar internamente
+  // apagar
+  for (int i=0;i<NUM_LEDS;i++) strip.setPixelColor(i, 0);
+  strip.show();
+
+  buildMessageColumns(MESSAGE); // construye buffer desde MESSAGE
+
+}
+
+void loop(void){
+  // Mantener tu servidor
+  server.handleClient();  // Handle a new client request
+  magnetometro.read();
+
+  // --- leer magnetómetro (tú ya lo haces) ---
+   mx = magnetometro.getX();
+  my = magnetometro.getY();
+  mz = magnetometro.getZ();
+  
+
+  // calcular ángulo 0..360 desde componentes
+  float ang_mag = atan2(my, mx) * 180.0 / M_PI;
+  if (ang_mag < 0.0f) ang_mag += 360.0f;
+  //Serial.println(ang_mag); 
+
+
+  // registrar nueva muestra para interpolación/predicción
+  onNewYaw(ang_mag, millis());
+  
+
+  // obtener yaw de alta tasa (estimado)
+  float yaw_hr = getHighRateYaw(millis()); // 0..360
+  
+  processYaw(yaw_hr);
+
+  // valores desde tu mando (suponiendo que los actualizas por comms en otro lugar)
+  int angle = scaledX; // 0..360
+  int amplitud = (switchValue == 1) ? 15 : 0; //antes 35
+
+  // diferencia angular mínima entre objetivo y estimado
+  float diff = shortestAngleDiffDeg(angle, yaw_hr); // objetivo - actual en [-180,180]
+
+  // calcular Speed usando la diferencia estimada
+  float Speed_f = float(sliderValue) + float(amplitud) * cos(diff * M_PI / 180.0f);
+
+  // mapear/limitar al rango PWM (ajusta según tu rango real)
+  int Speed = int(Speed_f + 0.5f);
+  if (Speed < 0) Speed = 0;
+  if (Speed > 255) Speed = 255;
+
+  analogWrite(PWM_PIN, Speed);
+
+
+}
+
+void handleRoot() {
+  String html = "<!DOCTYPE html><html><head><style>body { display: flex; justify-content: center; align-items: center; height: 100vh; flex-direction: column; }</style><script>";
+  html += "function updateJoystick(event) {";
+  html += "  var joystick = document.getElementById('joystick');";
+  html += "  var joystickDot = document.getElementById('joystickDot');";
+  html += "  var rect = joystick.getBoundingClientRect();";
+  html += "  var x = event.clientX - rect.left;";
+  html += "  var y = event.clientY - rect.top;";
+  html += "  var radius = joystick.clientWidth / 2;";
+  html += "  var angle = Math.atan2(y - radius, x - radius);";
+  html += "  var distance = Math.min(radius, Math.hypot(x - radius, y - radius));";
+  html += "  var newX = radius + distance * Math.cos(angle);";
+  html += "  var newY = radius + distance * Math.sin(angle);";
+  html += "  joystickDot.style.left = newX + 'px';";
+  html += "  joystickDot.style.top = newY + 'px';";
+  html += "  var normalizedX = (newX - radius) / radius * 100;";
+  html += "  var normalizedY = (newY - radius) / radius * 100;";
+  html += "  fetch('/joystick?x=' + normalizedX + '&y=' + normalizedY);";
+  html += "}";
+  html += "</script></head><body>";
+  html += "<h2>Mono S3 Controller</h2>";
+  html += "<p>Slider: <input type='range' id='slider' name='slider' min='0' max='255' onchange='fetch(\"/slider?value=\" + this.value)'></p>";
+  html += "<div class='joystick' id='joystick' style='width: 200px; height: 200px; background-color: #f0f0f0; border-radius: 50%; position: relative;' onmousemove='updateJoystick(event)'>";
+  html += "  <div id='joystickDot' style='width: 20px; height: 20px; background-color: #5B196A; border-radius: 50%; position: absolute; top: " + String(joystickYValue) + "%; left: " + String(joystickXValue) + "%; transform: translate(-50%, -50%);'></div>";
+  html += "</div>";
+  html += "<p>Switch: <input type='checkbox' id='switch' name='switch' onchange='fetch(\"/switch?value=\" + (this.checked ? 1 : 0))'></p>";
+  html += "</body></html>";
+  server.send(200, "text/html", html);
+}
+
+
+void handleSlider() {
+  sliderValue = server.arg("value").toInt();  // Get the value of the slider
+  //Serial.println(sliderValue);
+  //ESC.write(sliderValue);
+  server.send(200, "text/plain", "Slider value updated");  // Send a response to the client
+}
+
+void handleJoystick() {
+  int rawX = server.arg("x").toInt();  // Get the raw X value of the joystick
+  int rawY = server.arg("y").toInt();  // Get the raw Y value of the joystick
+  scaleJoystickValues(rawX, rawY, scaledX, scaledY);
+
+  //Serial.println("Joystick X: " + String(scaledX) + ", Joystick Y: " + String(scaledY));
+  server.send(200, "text/plain", "Joystick value updated");  // Send a response to the client
+
+}
+
+void handleSwitch() {
+  switchValue = server.arg("value").toInt() == 1;  // Get the value of the switch
+  //Serial.println(switchValue);
+  server.send(200, "text/plain", "Switch value updated");  // Send a response to the client
+}
+
+
+
+
+// libera memoria si existe
+void freeMessageCols() {
+  if (messageCols) {
+    free(messageCols);
+    messageCols = nullptr;
+    totalCols = 0;
+  }
+}
+
+// Build message -> columnas (aplica MIRROR_PER_CHAR si está activo)
+void buildMessageColumns(const char* msg) {
+  freeMessageCols();
+  int msgLen = strlen(msg);
+  // cada char: 5 cols + SPACING_COLS
+  totalCols = msgLen * (5 + SPACING_COLS);
+  if (totalCols <= 0) totalCols = 1;
+  messageCols = (uint16_t*)malloc(totalCols * sizeof(uint16_t));
+  if (!messageCols) {
+    totalCols = 0;
+    return;
+  }
+
+  int col = 0;
+  for (int c = 0; c < msgLen; c++) {
+    char ch = msg[c];
+    const uint8_t* f;
+    if (ch == ' ') f = font5x7[0];
+    else if (ch >= 'A' && ch <= 'Z') f = font5x7[ch - 'A' + 1];
+    else f = font5x7[0];
+
+    // si MIRROR_PER_CHAR: construimos las 5 columnas invertidas (espejo)
+    if (!MIRROR_PER_CHAR) {
+      for (int x = 0; x < 5; x++) {
+        uint16_t bits = 0;
+        for (int y = 0; y < NUM_LEDS; y++) {
+          bool bit = (f[x] & (1 << y)) != 0;
+          if (bit) bits |= (1 << y);
+        }
+        messageCols[col++] = bits;
+      }
+    } else {
+      // mirror: tomar columnas en orden normal pero voltear los bits horizontalmente
+      // para un espejo vertical, reconstruimos columna invertida (LSB<->MSB)
+      for (int x = 0; x < 5; x++) {
+        uint16_t bits = 0;
+        for (int y = 0; y < NUM_LEDS; y++) {
+          bool bit = (f[x] & (1 << y)) != 0;
+          if (bit) {
+            // poner en posición invertida vertical
+            bits |= (1 << (NUM_LEDS - 1 - y));
+          }
+        }
+        messageCols[col++] = bits;
+      }
+    }
+
+    // espacio entre caracteres
+    for (int s = 0; s < SPACING_COLS; s++) {
+      messageCols[col++] = 0;
+    }
+  }
+  // seguridad
+  if (col != totalCols) totalCols = col;
+}
+
+// Apagar todo (usar siempre para evitar restos)
+void allOff() {
+  for (int i=0;i<NUM_LEDS;i++) strip.setPixelColor(i, 0);
+  strip.show();
+  lastShownIndex = -1;
+}
+
+// Mostrar columna con control vertical invert y color rojo puro
+void showColumn(uint16_t bits) {
+  uint32_t red = strip.Color(DISPLAY_BRT, 0, 0);
+  for (int i = 0; i < NUM_LEDS; i++) {
+    int bitIndex = i;
+    if (VERTICAL_INVERT) bitIndex = NUM_LEDS - 1 - i;
+    if (bits & (1 << bitIndex)) strip.setPixelColor(i, red);
+    else strip.setPixelColor(i, 0);
+  }
+  strip.show();
+}
+
+// normalize angle 0..360
+float wrapAngle(float a) {
+  while (a < 0.0f) a += 360.0f;
+  while (a >= 360.0f) a -= 360.0f;
+  return a;
+}
+
+// MAIN: llama esto con yaw_hr (0..360) cada actualización de sensor
+// Reemplaza tu processYaw(...) por ESTA versión.
+// Asume que existen: messageCols[], totalCols, yawSmoothed, YAW_EMA_ALPHA, centerAngle, lastShownIndex, wrapAngle(), showColumn().
+
+void processYaw(float yaw_deg) {
+  // normalizar entrada
+  yaw_deg = wrapAngle(yaw_deg);
+
+  // --- EMA circular para suavizar yaw (opcional, deja si lo usas) ---
+  if (yawSmoothed < 0.0f) yawSmoothed = yaw_deg;
+  float a1 = yawSmoothed * (PI / 180.0f);
+  float a2 = yaw_deg * (PI / 180.0f);
+  float x = (1.0f - YAW_EMA_ALPHA) * cos(a1) + YAW_EMA_ALPHA * cos(a2);
+  float y = (1.0f - YAW_EMA_ALPHA) * sin(a1) + YAW_EMA_ALPHA * sin(a2);
+  float ang = atan2(y, x) * 180.0f / PI;
+  if (ang < 0) ang += 360.0f;
+  yawSmoothed = ang;
+  // --------------------------------------------------------------
+
+  // Calcular ángulo relativo desde centerAngle en rango [0..360)
+  float rel = wrapAngle(yawSmoothed - centerAngle); // 0..360
+
+  // Mapear 0..360 -> 0..totalCols-1
+  if (totalCols <= 0) {
+    // nada que mostrar
+    if (lastShownIndex != -1) { allOff(); lastShownIndex = -1; }
+    return;
+  }
+
+  float frac = rel / 360.0f; // 0..1
+  int idx = (int)floor(frac * (float)totalCols);
+  if (idx < 0) idx = 0;
+  if (idx >= totalCols) idx = totalCols - 1;
+
+  if (REVERSE_COLS) idx = totalCols - 1 - idx;
+
+  if (idx != lastShownIndex) {
+    lastShownIndex = idx;
+    showColumn(messageCols[idx]); // muestra la columna correspondiente del mensaje
+  }
+ }
+
+
+
